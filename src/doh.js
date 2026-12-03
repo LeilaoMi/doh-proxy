@@ -749,7 +749,7 @@ export async function handle(request, env = {}, ctx = {}) {
   if (!stealth) {
     if (url.pathname === "/") return new Response("DoH Proxy running. Endpoint: /dns-query", { status: 200, headers: textHeaders() });
     if (url.pathname === "/health") {
-      return new Response(JSON.stringify({ status: "ok", service: "doh-proxy", endpoint: "/dns-query" }), { status: 200, headers: jsonHeaders() });
+      return new Response(JSON.stringify({ status: "ok", service: "doh-server", endpoint: "/dns-query" }), { status: 200, headers: jsonHeaders() });
     }
   }
   const isDoh = url.pathname === "/dns-query" || (ePath && url.pathname === ePath);

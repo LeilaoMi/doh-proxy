@@ -181,13 +181,13 @@ cp wrangler.prod.example.toml wrangler.prod.toml   # 已 gitignore
 wrangler deploy -c wrangler.prod.toml
 ```
 
-> 两份配置的 Worker 名都是 `doh-proxy`。已用 `wrangler.prod.toml` 部署的，之后也只用它部署；直接 `wrangler deploy` 会打开 workers.dev 并去掉 `BESTIP` 绑定。想并行测试，先改 `wrangler.toml` 的 `name`，例如 `doh-proxy-test`。
+> 两份配置的 Worker 名都是 `doh-server`。已用 `wrangler.prod.toml` 部署的，之后也只用它部署；直接 `wrangler deploy` 会打开 workers.dev 并去掉 `BESTIP` 绑定。想并行测试，先改 `wrangler.toml` 的 `name`，例如 `doh-server-test`。
 
 ### Pages Functions（可选）
 
 ```bash
-wrangler pages secret put ECH_PATH --project-name doh-proxy   # Pages 不继承 Worker 的 secret
-wrangler pages deploy public --project-name doh-proxy
+wrangler pages secret put ECH_PATH --project-name doh-server   # Pages 不继承 Worker 的 secret
+wrangler pages deploy public --project-name doh-server
 ```
 
 Pages 没有 `RL` 限速绑定，`/dns-query` 不受限速保护；需要限速时请在 zone 的 WAF 里加 Rate limiting 规则，或只用 Workers 版。
