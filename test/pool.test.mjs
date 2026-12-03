@@ -229,3 +229,29 @@ test("handle(): all pool IPs ech:false -> upstream's own A record, not rewritten
   const got = await resolveA([row("104.16.0.1", "CU", false), row("104.16.0.2", "CT", false)]);
   assert.deepEqual(got, [UPSTREAM_IP.join(".")]);
 });
+
+test("MAX_IPS: non-numeric falls back to 4, over 8 clamps to 8", async () => {
+  const pool = Array.from({ length: 10 }, (_, i) => row(`104.16.0.${i + 1}`, "CU", true));
+  const { env } = mockEnv(pool);
+  const a = await getPreferredIps({ ...env, MAX_IPS: "abc" }, opts({ isp: "cu" }), { v4: true, v6: false });
+  assert.equal(a.v4.length, 4);
+  _resetMemo();
+  const b = await getPreferredIps({ ...env, MAX_IPS: "12" }, opts({ isp: "cu" }), { v4: true, v6: false });
+  assert.equal(b.v4.length, 8);
+  assert.equal(selectPoolIps(pool, { family: "v4", isp: "cu", max: NaN }).length, 4);
+});
+
+test("a failing pool logs once and falls back to upstream IPs", async () => {
+  const errors = [];
+  const origError = console.error;
+  console.error = (...a) => errors.push(a.join(" "));
+  try {
+    const { env } = mockEnv([]);
+    env.BESTIP = { async fetch() { return new Response("boom", { status: 500 }); } };
+    const got = await getPreferredIps(env, opts({ isp: "cu" }), { v4: true, v6: false });
+    assert.deepEqual(got.v4, []);
+    assert.equal(errors.filter((m) => m.includes("preferred IP pool unavailable")).length, 1);
+  } finally {
+    console.error = origError;
+  }
+});
