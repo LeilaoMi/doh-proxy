@@ -75,6 +75,16 @@ test("primary HTTP 500 falls back to DOH_FALLBACK once", async () => {
   assert.deepEqual(seen, ["https://primary.example/dns-query", "https://fallback.example/dns-query"]);
 });
 
+test("an invalid primary is a 503 even when a fallback is configured (config errors are not masked)", async () => {
+  const seen = [];
+  const res = await postDns(
+    { CACHE: "off", DOH_UPSTREAM: "not a host!!", DOH_FALLBACK: "https://fallback.example/dns-query" },
+    async (url, init) => { seen.push(String(url)); return dnsResponse(init.body); },
+  );
+  assert.equal(res.status, 503);
+  assert.deepEqual(seen, [], "fallback must not be tried for a config error");
+});
+
 test("without a fallback, a primary HTTP 500 is a 503", async () => {
   const res = await postDns({ CACHE: "off", DOH_UPSTREAM: "https://primary.example/dns-query" }, async () => new Response("boom", { status: 500 }));
   assert.equal(res.status, 503);
