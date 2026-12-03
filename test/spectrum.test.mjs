@@ -62,6 +62,16 @@ test("ECH_SKIP_CNAME=off disables the check", async () => {
   assert.deepEqual(await resolve("translate.example.com", "abc123.pacloudflare.com", { ECH_SKIP_CNAME: "off" }), [POOL_IP]);
 });
 
+test("ECH_FORCE does not override the Spectrum CNAME skip", async () => {
+  const got = await resolve("translate.example.com", "abc123.pacloudflare.com", { ECH_FORCE: "example.com" });
+  assert.ok(got.includes(SPECTRUM_IP.join(".")), JSON.stringify(got));
+  assert.ok(!got.includes(POOL_IP));
+});
+
+test("ECH_FORCE still rewrites a normal Cloudflare A record", async () => {
+  assert.deepEqual(await resolve("www.example.com", null, { ECH_FORCE: "example.com" }), [POOL_IP]);
+});
+
 test("skipByCname: suffix match on the name or any target, custom list", () => {
   assert.equal(skipByCname({}, "a.example.com", ["x.pacloudflare.com"]), true);
   assert.equal(skipByCname({}, "x.pacloudflare.com", []), true);

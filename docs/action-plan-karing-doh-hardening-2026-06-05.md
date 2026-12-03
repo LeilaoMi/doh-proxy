@@ -1,5 +1,7 @@
 # doh-proxy 后续改造执行计划
 
+> 结构注记（2026-12-04）：本文是 2026-06-05 的快照，写的文件结构已不存在。现行结构：全部逻辑在 `src/doh.js`，`worker.js` 只是 7 行 re-export，`functions/` 只有 `[[path]].js`（转交 `src/doh.js`）。文中 `worker.js` / `functions/dns-query.js` / `functions/health.js` 的改动点如今都在 `src/doh.js` 里，结论本身未改。
+
 > 注：文中自用域名已替换为 `example.com` 占位（如 `doh.example.com`），按自己的部署替换。
 
 生成时间：2026-06-05（Asia/Shanghai）
@@ -371,8 +373,8 @@ README.md
 验证：
 
 ```bash
-node --check worker.js
-node --check functions/dns-query.js
+node --check src/doh.js
+node --check functions/[[path]].js
 node --check scripts/test-doh.js
 node scripts/test-doh.js https://doh.example.com/dns-query example.com
 ```

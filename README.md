@@ -51,10 +51,10 @@ https://doh.example.com/<ECH_PATH>       # 浏览器
 
 ECH 端点对每个 A / AAAA / HTTPS 查询：
 
-1. 先向上游查 A 记录，地址落在 Cloudflare 公布网段内即判定为 CF 站点；没有 A 记录时再看 AAAA（也可用 `ECH_FORCE` / `ECH_EXCLUDE` 手动指定）。域名本身或 CNAME 链命中 `ECH_SKIP_CNAME`（默认是 Spectrum 用的 `pacloudflare.com`）时不改写，原样透传。不用 SOA/NS 判定：CF 托管的域名里可能有未开代理（灰云）的记录，按 SOA 改写会把这类站点解析坏。
+1. 先向上游查 A 记录，地址落在 Cloudflare 公布网段内即判定为 CF 站点；没有 A 记录时再看 AAAA（也可用 `ECH_FORCE` / `ECH_EXCLUDE` 手动指定）。域名本身或 CNAME 链命中 `ECH_SKIP_CNAME`（默认是 Spectrum 用的 `pacloudflare.com`）时不改写，原样透传。`ECH_FORCE` 也不绕过这条检查：强制域名同样先查上游 A、命中 CNAME 跳过时不改写（代价是强制域名每次多一次上游查询，上游挂时退回纯转发）。不用 SOA/NS 判定：CF 托管的域名里可能有未开代理（灰云）的记录，按 SOA 改写会把这类站点解析坏。
 2. 非 CF 站点：原样转发。
 3. CF 站点：
-   - **HTTPS**：合成 `1 . alpn=h3,h2 ipv4hint=<优选> ech=<CF 当前 ECHConfig>`。ECHConfig 从 `cloudflare-ech.com` 的 HTTPS 记录自动获取并缓存 30 分钟（CF 约每小时轮换，旧配置仍有效数小时）。
+   - **HTTPS**：合成 `1 . alpn=h3,h2 ipv4hint=<优选> ech=<CF 当前 ECHConfig>`。ECHConfig 从 `cloudflare-ech.com` 的 HTTPS 记录自动获取并缓存 30 分钟（CF 约每小时轮换，旧配置仍有效数小时）。获取失败时 60 秒内不再重试（负缓存），期间有旧值用旧值、无旧值则 HTTPS 记录不带 ech。
    - **A / AAAA**：返回优选 IP，记录直接挂在查询名下（CNAME 展平；Chromium 要求 A/AAAA 与 HTTPS 同名才会用 ECH）。
    - 没配置优选 IP 时，回退为上游原始的 CF 地址，仍注入 ECH。
 4. 改写过程出错时自动回退为纯转发，不会让解析失败。
@@ -73,7 +73,9 @@ Cloudflare 边缘对所有 CF 站点都接受 ECH，即使站点面板里关了 
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DOH_UPSTREAM` / `DOH` | `cloudflare-dns.com` | 上游 DoH |
+| `DOH_UPSTREAM` / `DOH` | `cloudflare-dns.com` | 上游 DoH；非法值时请求返回 503 |
+| `DOH_FALLBACK` / `UPSTREAM_FALLBACK_URL` | 空（关闭） | 备用上游 DoH；主上游失败（HTTP 非 2xx / 超时 / 抛错）时重试一次，超时固定 4000ms。部署端设 `DOH_UPSTREAM=https://dns.google/dns-query` + `DOH_FALLBACK=https://cloudflare-dns.com/dns-query` 即主 dns.google、备 cloudflare |
+| `UPSTREAM_TIMEOUT` | `4000` | 上游请求超时（毫秒），最小 250；非法值回落 4000。主上游、备用上游与优选池请求都受此限 |
 | `ECH_PATH` | 空（关闭） | ECH 端点路径。用 `wrangler secret put ECH_PATH` 设置不可猜测的值，不要写进仓库；泄露后换一个即可 |
 | `ECH_ALPN` | `h3,h2` | 注入的 alpn；带 `?isp=` 时被 `ECH_ALPN_BY_ISP` 覆盖 |
 | `ECH_ALPN_BY_ISP` | `ct:h3,h2;cu:h3,h2;cm:h2` | 带 `?isp=` 时按运营商覆盖 alpn，设为 `off` 关闭。Worker 发不了 UDP，无法实测 QUIC，所以是静态开关 |
@@ -85,7 +87,7 @@ Cloudflare 边缘对所有 CF 站点都接受 ECH，即使站点面板里关了 
 | `BEST_IPV4` / `BEST_IPV6` | 空 | 固定优选 IP，逗号分隔 |
 | `BEST_IPV4_CT` / `_CU` / `_CM`（IPv6 同理） | 空 | 按运营商的固定优选 IP，带 `?isp=` 时优先使用 |
 | `BEST_IP_URL` | 空 | 优选池地址，格式见「优选 IP」。有 `BESTIP` 绑定时也用它的 host |
-| `MAX_IPS` | `4` | 每个地址族最多返回几个 IP（1–8） |
+| `MAX_IPS` | `4` | 每个地址族最多返回几个 IP（1–8）；非法值回落 4 |
 | `POOL_LIMIT` | `200` | 每次向优选池请求的条数（1–1000，cf-best-ip 最多返回 200） |
 | `CLASSIFY_ECS` | `off` | 判断是否为 CF 站点时是否带 ECS。默认不带，按全球视角判断：不少站点会给国内网段返回非 CF 的 CDN，带 ECS 判断会让这些站点失去 ECH。透传的应答仍然带 ECS |
 | `ECS` | `off` | 开启后把客户端 IP 的 /24（IPv6 /56）写入 EDNS。默认上游 1.1.1.1 不使用 ECS，配合 `dns.google` 才有意义。国内用户建议设为 `DOH_UPSTREAM=dns.google` 加 `ECS=on`，否则国内站会被解析到海外节点 |
@@ -119,7 +121,7 @@ Cloudflare 边缘对所有 CF 站点都接受 ECH，即使站点面板里关了 
 
 不带 `?isp=` 时忽略运营商标，即 `ech: true` 在前、未知在后。全部被剔除时不改写，回退上游原始 IP（HTTPS 记录不带 ipv4hint/ipv6hint）。IPv4、IPv6 分别计算。旧版池接口（没有 `ech` 字段）：本运营商的 IP 在前，不足 `MAX_IPS` 时先用无运营商标的补齐，最后才用其他运营商的。手动配置的 IP（`?ip4=`、`BEST_IPV4*` 等）不做 ECH 过滤。
 
-请求池子时总会带上 `limit=200`（可用 `POOL_LIMIT` 改，`BEST_IP_URL` 里原有的 `limit` / `top` 会被替换），让过滤后每个运营商仍有足够的可用 IP；并附加 `ech=1`，支持该参数的池接口会在服务端先排除 `ech: false`，不支持的接口会忽略它，客户端过滤照常生效。池结果缓存 10 分钟，请求失败时回退上游 IP。
+请求池子时总会带上 `limit=200`（可用 `POOL_LIMIT` 改，`BEST_IP_URL` 里原有的 `limit` / `top` 会被替换），让过滤后每个运营商仍有足够的可用 IP；并附加 `ech=1`，支持该参数的池接口会在服务端先排除 `ech: false`，不支持的接口会忽略它，客户端过滤照常生效。池结果缓存 10 分钟，请求失败时回退上游 IP，并记一条 error 日志。
 
 优先级（IPv4、IPv6 各自独立判断）：`?ip4=` / `?ip6=` > `BEST_IPV4_<运营商>` > `BEST_IPV4` > 优选池 > 上游原 IP。格式不对的 IP 会被忽略，不会挡住下一级。
 

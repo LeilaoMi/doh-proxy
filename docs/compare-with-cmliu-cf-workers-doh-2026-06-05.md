@@ -1,5 +1,7 @@
 # doh-proxy 与 cmliu/CF-Workers-DoH 对比结论
 
+> 结构注记（2026-12-04）：本文是 2026-06-05 的快照，写的文件结构已不存在。现行结构：全部逻辑在 `src/doh.js`，`worker.js` 只是 7 行 re-export，`functions/` 只有 `[[path]].js`（转交 `src/doh.js`）。文中 `worker.js` / `functions/dns-query.js` 的改动点如今都在 `src/doh.js` 里，结论本身未改。
+
 > 注：文中自用域名已替换为 `example.com` 占位（如 `doh.example.com`），按自己的部署替换。
 
 生成时间：2026-06-05（Asia/Shanghai）
@@ -29,9 +31,11 @@
 ```text
 doh-proxy/
 ├── README.md
-├── worker.js
+├── worker.js          # 7 行 re-export，逻辑在 src/doh.js
+├── src/
+│   └── doh.js         # 全部逻辑
 ├── functions/
-│   └── dns-query.js
+│   └── [[path]].js    # 转交 src/doh.js
 ├── public/
 │   └── index.html
 ├── scripts/
@@ -75,8 +79,8 @@ Domain:   example.com
 语法检查：
 
 ```bash
-node --check worker.js
-node --check functions/dns-query.js
+node --check src/doh.js
+node --check functions/[[path]].js
 node --check scripts/test-doh.js
 ```
 
@@ -216,13 +220,13 @@ doh-test.example.com
 
 ## 9. 后续修改注意事项
 
-1. `worker.js` 与 `functions/dns-query.js` 当前逻辑高度相似，但分别服务 Workers 与 Pages Functions。改协议逻辑时要同步两边，避免 Workers 可用但 Pages 版本落后。
+1. 逻辑已收敛到 `src/doh.js` 一份代码，`worker.js`（Workers）与 `functions/[[path]].js`（Pages Functions）都只是转交，改协议逻辑只改 `src/doh.js` 一处，不用再同步两边。
 2. 当前固定路径 `/dns-query` 是好事，最适合标准 DoH 客户端；不要为了“隐藏”轻易换路径，除非客户端都能同步更新。
 3. 如果要引入 TOKEN 鉴权，要注意很多 DoH 客户端只接受标准 DoH URL，不一定支持额外 header；路径 token 可以用，但会改变 URL。
 4. 如果要降低公开滥用风险，优先考虑：保留非显眼子域、根路径只显示简单文本、不要加开放查询 UI。
 5. 每次改动后至少验证：
-   - `node --check worker.js`
-   - `node --check functions/dns-query.js`
+   - `node --check src/doh.js`
+   - `node --check functions/[[path]].js`
    - `node --check scripts/test-doh.js`
    - `node scripts/test-doh.js https://doh.example.com/dns-query example.com`
 

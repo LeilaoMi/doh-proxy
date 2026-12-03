@@ -5,6 +5,11 @@ const DEFAULT_UPSTREAM = "cloudflare-dns.com";
 const DEFAULT_ECH_SOURCE = "cloudflare-ech.com";
 const DEFAULT_ALPN = "h3,h2";
 const DEFAULT_MAX_IPS = 4;
+// Upstream fetch timeout (ms): smart-doh-ech uses 4000 for both primary and fallback.
+const DEFAULT_UPSTREAM_TIMEOUT = 4000;
+const FALLBACK_TIMEOUT = 4000;
+// Failed ECH config lookups are not retried for this long (negative cache).
+const NEGATIVE_CACHE_MS = 60_000;
 // CNAME targets that sit on Cloudflare IPs but are not the HTTP reverse proxy (Spectrum), so ECH
 // through them fails. Matched as suffixes against every CNAME target in the upstream A answer.
 const DEFAULT_ECH_SKIP_CNAME = "pacloudflare.com";
@@ -43,13 +48,36 @@ const textHeaders = (x = {}) => cors({ "content-type": "text/plain; charset=utf-
 const jsonHeaders = (x = {}) => cors({ "content-type": "application/json; charset=utf-8", "cache-control": NO_STORE, ...x });
 
 // ---------- config ----------
-export function getUpstream(env) {
-  const value = String(env?.DOH_UPSTREAM || env?.DOH || DEFAULT_UPSTREAM).trim().replace(/\/+$/, "");
-  if (/^https?:\/\//.test(value)) {
-    const url = new URL(value);
+/** Normalize an upstream value to a full DoH URL, or null when it cannot be one. */
+function normalizeUpstream(value) {
+  const v = String(value ?? "").trim().replace(/\/+$/, "");
+  if (!v || /\s/.test(v)) return null;
+  try {
+    const url = new URL(/^https?:\/\//.test(v) ? v : `https://${v}/dns-query`);
+    if (!url.hostname) return null;
     return `${url.origin}${url.pathname === "/" ? "/dns-query" : url.pathname}`;
-  }
-  return `https://${value}/dns-query`;
+  } catch { return null; }
+}
+
+export function getUpstream(env) {
+  const url = normalizeUpstream(env?.DOH_UPSTREAM || env?.DOH || DEFAULT_UPSTREAM);
+  if (!url) throw new Error(`upstream config invalid: ${env?.DOH_UPSTREAM || env?.DOH || DEFAULT_UPSTREAM}`);
+  return url;
+}
+
+/** Fallback upstream (DOH_FALLBACK, alias UPSTREAM_FALLBACK_URL); null = disabled. Invalid values are ignored with a log, never fatal. */
+function getFallback(env) {
+  const raw = String(env?.DOH_FALLBACK || env?.UPSTREAM_FALLBACK_URL || "").trim();
+  if (!raw) return null;
+  const url = normalizeUpstream(raw);
+  if (!url) console.error("invalid DOH_FALLBACK, ignoring:", raw);
+  return url;
+}
+
+/** Upstream timeout in ms: UPSTREAM_TIMEOUT, at least 250, default 4000. Non-numeric falls back to the default. */
+function upstreamTimeout(env) {
+  const n = Math.floor(Number(env?.UPSTREAM_TIMEOUT));
+  return Number.isFinite(n) ? Math.max(250, n) : DEFAULT_UPSTREAM_TIMEOUT;
 }
 const on = (v) => /^(1|on|true|yes)$/i.test(String(v ?? "").trim());
 const list = (v) => String(v ?? "").split(/[\s,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -250,6 +278,46 @@ function cacheTtl(msg) {
 }
 
 /**
+ * fetch with a hard timeout. Mirrors smart-doh-ech's fetchWithTimeout (AbortController +
+ * AbortSignal.timeout + a Promise.race fallback, so even a fetch that ignores the signal
+ * cannot hang the request). Rejects with an "upstream ..." error so callers map it to 503.
+ */
+async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
+  const controller = new AbortController();
+  let signal = controller.signal;
+  try {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      signal = typeof AbortSignal.any === "function"
+        ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
+    }
+  } catch { signal = controller.signal; }
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { controller.abort(); } catch { /* ignore */ }
+      reject(new Error(`upstream timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([fetchImpl(url, { ...init, signal }), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** One DoH POST to `url` with a timeout; throws an "upstream ..." error on failure. */
+async function fetchUpstream(url, q, timeoutMs) {
+  const res = await fetchWithTimeout(fetch, url, {
+    method: "POST",
+    headers: { accept: "application/dns-message", "content-type": "application/dns-message", "cache-control": "no-store" },
+    body: q,
+  }, timeoutMs);
+  if (!res.ok) throw new Error(`upstream HTTP ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/**
  * Query the upstream for one name/type, optionally with our ECS OPT record.
  * `flags` carries the client's CD bit, DO bit and query class for the ECS pass-through path, so a
  * rebuilt query keeps DNSSEC semantics; they are part of the cache key.
@@ -278,13 +346,16 @@ async function upstreamRaw(env, ctx, origin, q, keyPart) {
     const hit = await cache.match(key).catch(() => null);
     if (hit) return new Uint8Array(await hit.arrayBuffer());
   }
-  const res = await fetch(getUpstream(env), {
-    method: "POST",
-    headers: { accept: "application/dns-message", "content-type": "application/dns-message", "cache-control": "no-store" },
-    body: q,
-  });
-  if (!res.ok) throw new Error(`upstream HTTP ${res.status}`);
-  const buf = new Uint8Array(await res.arrayBuffer());
+  const primary = getUpstream(env); // config error: fail fast, never masked by the fallback
+  let buf;
+  try {
+    buf = await fetchUpstream(primary, q, upstreamTimeout(env));
+  } catch (e) {
+    const fallback = getFallback(env);
+    if (!fallback) throw e;
+    console.error("upstream failed, trying fallback:", e?.message || e);
+    buf = await fetchUpstream(fallback, q, FALLBACK_TIMEOUT);
+  }
   if (cache) {
     let ttl = 0;
     try { ttl = cacheTtl(parseMessage(buf)); } catch { ttl = 0; }
@@ -320,19 +391,25 @@ async function getEchConfig(env, ctx, origin) {
   const source = String(env?.ECH_SOURCE || DEFAULT_ECH_SOURCE).trim().toLowerCase();
   const m = memo.get("ech:" + source);
   if (m && m.exp > Date.now()) return m.val;
-  const buf = await upstreamQuery(env, ctx, origin, source, TYPE.HTTPS, null);
-  const msg = parseMessage(buf);
-  for (const rr of msg.answers) {
-    if (rr.type !== TYPE.HTTPS) continue;
-    const ech = parseSvcParams(rr.rdata).params[5];
-    if (ech?.length) {
-      const val = new Uint8Array(ech);
-      memo.set("ech:" + source, { val, exp: Date.now() + 30 * 60 * 1000 });
-      return val;
+  try {
+    const buf = await upstreamQuery(env, ctx, origin, source, TYPE.HTTPS, null);
+    const msg = parseMessage(buf);
+    for (const rr of msg.answers) {
+      if (rr.type !== TYPE.HTTPS) continue;
+      const ech = parseSvcParams(rr.rdata).params[5];
+      if (ech?.length) {
+        const val = new Uint8Array(ech);
+        memo.set("ech:" + source, { val, exp: Date.now() + 30 * 60 * 1000, negative: false });
+        return val;
+      }
     }
+    throw new Error("no ECH SvcParam in upstream HTTPS answer");
+  } catch (e) {
+    // Negative cache: a failed lookup is not retried for 60s (a stale value, if any, keeps serving).
+    memo.set("ech:" + source, { val: m?.val ?? null, exp: Date.now() + NEGATIVE_CACHE_MS, negative: true });
+    if (m?.val) return m.val; // stale is better than nothing
+    return null;
   }
-  if (m) return m.val; // stale is better than nothing
-  return null;
 }
 
 // ---------- preferred IP pool ----------
@@ -347,7 +424,8 @@ const NEED_BOTH = Object.freeze({ v4: true, v6: true });
  * @returns {Promise<{v4: string[], v6: string[]}>}
  */
 export async function getPreferredIps(env, opts, need = NEED_BOTH) {
-  const max = Math.max(1, Math.min(8, +(env?.MAX_IPS || DEFAULT_MAX_IPS)));
+  const n = Math.floor(Number(env?.MAX_IPS));
+  const max = Number.isFinite(n) && n >= 1 ? Math.min(n, 8) : DEFAULT_MAX_IPS;
   // Per address family: ?ip4=/?ip6= > BEST_IPV4_<ISP>/BEST_IPV6_<ISP> (with ?isp=) > BEST_IPV4/BEST_IPV6 > pool.
   const fixed = (fam, valid) => {
     const k = `BEST_IP${fam}`;
@@ -360,7 +438,7 @@ export async function getPreferredIps(env, opts, need = NEED_BOTH) {
   const want4 = need.v4 && !v4.length;
   const want6 = need.v6 && !v6.length;
   if ((want4 || want6) && (env?.BESTIP || env?.BEST_IP_URL)) {
-    const pool = await loadPool(env).catch(() => []);
+    const pool = await loadPool(env).catch((e) => { console.error("preferred IP pool unavailable:", e?.message || e); return []; });
     // Pool IPs are ECH-filtered; manual IPs above (?ip4=, BEST_IPV4*) are trusted as-is.
     if (want4) v4 = selectPoolIps(pool, { family: "v4", isp: opts.isp, max }).filter(isV4);
     if (want6) v6 = selectPoolIps(pool, { family: "v6", isp: opts.isp, max }).filter(isV6);
@@ -402,7 +480,8 @@ export function selectPoolIps(pool, { family, isp = null, max = DEFAULT_MAX_IPS 
     else t = ok ? 4 : 5;
     tiers[t].push(r.ip);
   }
-  return [...new Set(tiers.flat())].slice(0, Math.max(0, max));
+  const limit = Number.isFinite(max) ? Math.max(0, Math.min(8, Math.floor(max))) : DEFAULT_MAX_IPS;
+  return [...new Set(tiers.flat())].slice(0, limit);
 }
 
 /**
@@ -435,7 +514,10 @@ async function loadPool(env) {
   if (m && m.exp > Date.now()) return m.val;
   // cf-best-ip checks ALLOWED_HOSTS, so the binding request must carry its real hostname.
   const poolUrl = poolRequestUrl(env);
-  const res = env.BESTIP ? await env.BESTIP.fetch(new Request(poolUrl)) : await fetch(poolUrl);
+  const timeoutMs = upstreamTimeout(env);
+  const res = env.BESTIP
+    ? await fetchWithTimeout((u, init) => env.BESTIP.fetch(new Request(u, init)), poolUrl, {}, timeoutMs)
+    : await fetchWithTimeout(fetch, poolUrl, {}, timeoutMs);
   if (!res.ok) throw new Error(`pool HTTP ${res.status}`);
   const data = await res.json();
   const val = (data.ips || []).filter((r) => r && r.ip && r.tested !== false);
@@ -476,11 +558,14 @@ export function skipByCname(env, name, targets) {
 
 async function classify(env, ctx, origin, name, ecs) {
   if (matchSuffix(name, list(env?.ECH_EXCLUDE))) return { cf: false };
-  if (matchSuffix(name, list(env?.ECH_FORCE))) return { cf: true, forced: true };
   const buf = await upstreamQuery(env, ctx, origin, name, TYPE.A, ecs);
   const msg = parseMessage(buf);
+  // CNAME check comes before ECH_FORCE: a forced name behind a Spectrum CNAME must not be
+  // rewritten. Cost: forced names now always pay one upstream A query, and fall back to plain
+  // forwarding when the upstream is down (see echResolve's catch in resolveWire).
   if (skipByCname(env, name, cnameTargets(buf, msg))) return { cf: false, skipped: "cname" };
   const ips = msg.answers.filter((r) => r.type === TYPE.A).map((r) => rdataA(r.rdata));
+  if (matchSuffix(name, list(env?.ECH_FORCE))) return { cf: true, forced: true, ips };
   if (ips.length) return { cf: ips.some(isCfV4), ips };
   // IPv6-only names: fall back to AAAA. (SOA/NS is deliberately NOT used: a Cloudflare zone
   // can hold DNS-only records that are not proxied, and rewriting those would break the site.)
@@ -644,7 +729,9 @@ async function resolveJson(request, env, ctx, url) {
     const msg = parseMessage(wire);
     return new Response(JSON.stringify({ name, type: typeS, mode: ech ? "ech" : "plain", rewritten, rcode: msg.rcode, info: info || null, answers: msg.answers.map(describeRR) }, null, 2), { status: 200, headers: jsonHeaders() });
   } catch (e) {
-    return new Response(JSON.stringify({ error: String(e?.message || e) }), { status: 502, headers: jsonHeaders() });
+    const msg = String(e?.message || e);
+    const status = msg.startsWith("upstream") ? 503 : 502;
+    return new Response(JSON.stringify({ error: msg }), { status, headers: jsonHeaders() });
   }
 }
 
