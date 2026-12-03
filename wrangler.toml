@@ -1,4 +1,4 @@
-name = "doh-proxy"
+name = "doh-server"
 main = "worker.js"
 compatibility_date = "2026-05-30"
 
