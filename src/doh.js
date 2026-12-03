@@ -346,9 +346,10 @@ async function upstreamRaw(env, ctx, origin, q, keyPart) {
     const hit = await cache.match(key).catch(() => null);
     if (hit) return new Uint8Array(await hit.arrayBuffer());
   }
+  const primary = getUpstream(env); // config error: fail fast, never masked by the fallback
   let buf;
   try {
-    buf = await fetchUpstream(getUpstream(env), q, upstreamTimeout(env));
+    buf = await fetchUpstream(primary, q, upstreamTimeout(env));
   } catch (e) {
     const fallback = getFallback(env);
     if (!fallback) throw e;
