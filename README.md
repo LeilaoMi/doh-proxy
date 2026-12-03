@@ -73,7 +73,7 @@ Cloudflare 边缘对所有 CF 站点都接受 ECH，即使站点面板里关了 
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DOH_UPSTREAM` / `DOH` | `cloudflare-dns.com` | 上游 DoH |
+| `DOH_UPSTREAM` / `DOH` | `cloudflare-dns.com` | 上游 DoH；非法值时请求返回 503 |
 | `DOH_FALLBACK` / `UPSTREAM_FALLBACK_URL` | 空（关闭） | 备用上游 DoH；主上游失败（HTTP 非 2xx / 超时 / 抛错）时重试一次，超时固定 4000ms。部署端设 `DOH_UPSTREAM=https://dns.google/dns-query` + `DOH_FALLBACK=https://cloudflare-dns.com/dns-query` 即主 dns.google、备 cloudflare |
 | `UPSTREAM_TIMEOUT` | `4000` | 上游请求超时（毫秒），最小 250；非法值回落 4000。主上游、备用上游与优选池请求都受此限 |
 | `ECH_PATH` | 空（关闭） | ECH 端点路径。用 `wrangler secret put ECH_PATH` 设置不可猜测的值，不要写进仓库；泄露后换一个即可 |
@@ -87,7 +87,7 @@ Cloudflare 边缘对所有 CF 站点都接受 ECH，即使站点面板里关了 
 | `BEST_IPV4` / `BEST_IPV6` | 空 | 固定优选 IP，逗号分隔 |
 | `BEST_IPV4_CT` / `_CU` / `_CM`（IPv6 同理） | 空 | 按运营商的固定优选 IP，带 `?isp=` 时优先使用 |
 | `BEST_IP_URL` | 空 | 优选池地址，格式见「优选 IP」。有 `BESTIP` 绑定时也用它的 host |
-| `MAX_IPS` | `4` | 每个地址族最多返回几个 IP（1–8） |
+| `MAX_IPS` | `4` | 每个地址族最多返回几个 IP（1–8）；非法值回落 4 |
 | `POOL_LIMIT` | `200` | 每次向优选池请求的条数（1–1000，cf-best-ip 最多返回 200） |
 | `CLASSIFY_ECS` | `off` | 判断是否为 CF 站点时是否带 ECS。默认不带，按全球视角判断：不少站点会给国内网段返回非 CF 的 CDN，带 ECS 判断会让这些站点失去 ECH。透传的应答仍然带 ECS |
 | `ECS` | `off` | 开启后把客户端 IP 的 /24（IPv6 /56）写入 EDNS。默认上游 1.1.1.1 不使用 ECS，配合 `dns.google` 才有意义。国内用户建议设为 `DOH_UPSTREAM=dns.google` 加 `ECS=on`，否则国内站会被解析到海外节点 |
@@ -121,7 +121,7 @@ Cloudflare 边缘对所有 CF 站点都接受 ECH，即使站点面板里关了 
 
 不带 `?isp=` 时忽略运营商标，即 `ech: true` 在前、未知在后。全部被剔除时不改写，回退上游原始 IP（HTTPS 记录不带 ipv4hint/ipv6hint）。IPv4、IPv6 分别计算。旧版池接口（没有 `ech` 字段）：本运营商的 IP 在前，不足 `MAX_IPS` 时先用无运营商标的补齐，最后才用其他运营商的。手动配置的 IP（`?ip4=`、`BEST_IPV4*` 等）不做 ECH 过滤。
 
-请求池子时总会带上 `limit=200`（可用 `POOL_LIMIT` 改，`BEST_IP_URL` 里原有的 `limit` / `top` 会被替换），让过滤后每个运营商仍有足够的可用 IP；并附加 `ech=1`，支持该参数的池接口会在服务端先排除 `ech: false`，不支持的接口会忽略它，客户端过滤照常生效。池结果缓存 10 分钟，请求失败时回退上游 IP。
+请求池子时总会带上 `limit=200`（可用 `POOL_LIMIT` 改，`BEST_IP_URL` 里原有的 `limit` / `top` 会被替换），让过滤后每个运营商仍有足够的可用 IP；并附加 `ech=1`，支持该参数的池接口会在服务端先排除 `ech: false`，不支持的接口会忽略它，客户端过滤照常生效。池结果缓存 10 分钟，请求失败时回退上游 IP，并记一条 error 日志。
 
 优先级（IPv4、IPv6 各自独立判断）：`?ip4=` / `?ip6=` > `BEST_IPV4_<运营商>` > `BEST_IPV4` > 优选池 > 上游原 IP。格式不对的 IP 会被忽略，不会挡住下一级。
 
