@@ -3,7 +3,7 @@
 #   wrangler deploy -c wrangler.prod.toml
 # 只有 routes、Service Binding 这类必须写在配置文件里的东西才放这里；
 # 普通变量（BEST_IPV4_CT 等）也可以继续在控制台填，keep_vars 会保留它们。
-name = "doh-proxy"
+name = "doh-server"
 main = "worker.js"
 compatibility_date = "2026-05-30"
 keep_vars = true
