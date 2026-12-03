@@ -51,10 +51,10 @@ https://doh.example.com/<ECH_PATH>       # 浏览器
 
 ECH 端点对每个 A / AAAA / HTTPS 查询：
 
-1. 先向上游查 A 记录，地址落在 Cloudflare 公布网段内即判定为 CF 站点；没有 A 记录时再看 AAAA（也可用 `ECH_FORCE` / `ECH_EXCLUDE` 手动指定）。域名本身或 CNAME 链命中 `ECH_SKIP_CNAME`（默认是 Spectrum 用的 `pacloudflare.com`）时不改写，原样透传。不用 SOA/NS 判定：CF 托管的域名里可能有未开代理（灰云）的记录，按 SOA 改写会把这类站点解析坏。
+1. 先向上游查 A 记录，地址落在 Cloudflare 公布网段内即判定为 CF 站点；没有 A 记录时再看 AAAA（也可用 `ECH_FORCE` / `ECH_EXCLUDE` 手动指定）。域名本身或 CNAME 链命中 `ECH_SKIP_CNAME`（默认是 Spectrum 用的 `pacloudflare.com`）时不改写，原样透传。`ECH_FORCE` 也不绕过这条检查：强制域名同样先查上游 A、命中 CNAME 跳过时不改写（代价是强制域名每次多一次上游查询，上游挂时退回纯转发）。不用 SOA/NS 判定：CF 托管的域名里可能有未开代理（灰云）的记录，按 SOA 改写会把这类站点解析坏。
 2. 非 CF 站点：原样转发。
 3. CF 站点：
-   - **HTTPS**：合成 `1 . alpn=h3,h2 ipv4hint=<优选> ech=<CF 当前 ECHConfig>`。ECHConfig 从 `cloudflare-ech.com` 的 HTTPS 记录自动获取并缓存 30 分钟（CF 约每小时轮换，旧配置仍有效数小时）。
+   - **HTTPS**：合成 `1 . alpn=h3,h2 ipv4hint=<优选> ech=<CF 当前 ECHConfig>`。ECHConfig 从 `cloudflare-ech.com` 的 HTTPS 记录自动获取并缓存 30 分钟（CF 约每小时轮换，旧配置仍有效数小时）。获取失败时 60 秒内不再重试（负缓存），期间有旧值用旧值、无旧值则 HTTPS 记录不带 ech。
    - **A / AAAA**：返回优选 IP，记录直接挂在查询名下（CNAME 展平；Chromium 要求 A/AAAA 与 HTTPS 同名才会用 ECH）。
    - 没配置优选 IP 时，回退为上游原始的 CF 地址，仍注入 ECH。
 4. 改写过程出错时自动回退为纯转发，不会让解析失败。
@@ -74,6 +74,8 @@ Cloudflare 边缘对所有 CF 站点都接受 ECH，即使站点面板里关了 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `DOH_UPSTREAM` / `DOH` | `cloudflare-dns.com` | 上游 DoH |
+| `DOH_FALLBACK` / `UPSTREAM_FALLBACK_URL` | 空（关闭） | 备用上游 DoH；主上游失败（HTTP 非 2xx / 超时 / 抛错）时重试一次，超时固定 4000ms。部署端设 `DOH_UPSTREAM=https://dns.google/dns-query` + `DOH_FALLBACK=https://cloudflare-dns.com/dns-query` 即主 dns.google、备 cloudflare |
+| `UPSTREAM_TIMEOUT` | `4000` | 上游请求超时（毫秒），最小 250；非法值回落 4000。主上游、备用上游与优选池请求都受此限 |
 | `ECH_PATH` | 空（关闭） | ECH 端点路径。用 `wrangler secret put ECH_PATH` 设置不可猜测的值，不要写进仓库；泄露后换一个即可 |
 | `ECH_ALPN` | `h3,h2` | 注入的 alpn；带 `?isp=` 时被 `ECH_ALPN_BY_ISP` 覆盖 |
 | `ECH_ALPN_BY_ISP` | `ct:h3,h2;cu:h3,h2;cm:h2` | 带 `?isp=` 时按运营商覆盖 alpn，设为 `off` 关闭。Worker 发不了 UDP，无法实测 QUIC，所以是静态开关 |
